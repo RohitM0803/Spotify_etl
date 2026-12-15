@@ -3,12 +3,16 @@ __pycache__/
 *.py[cod]
 *.egg-info/
 .venv/
+.dbt-venv/
 venv/
+dbt/profiles/.user.yml
 
 # Local configuration and credentials
 .env
 .env.*
 !.env.example
+.secrets/
+.aws/
 
 # Local ETL output and Airflow runtime files
 *.sqlite
@@ -16,6 +20,12 @@ venv/
 *.db
 logs/
 plugins/
+.pytest_cache/
+.airflow-test/
+.coverage
+htmlcov/
+target/
+dist/
 
 # Editor and operating system files
 .vscode/

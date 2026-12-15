@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest -q
+
+  dbt-compile:
+    runs-on: ubuntu-latest
+    env:
+      DBT_WAREHOUSE_HOST: 127.0.0.1
+      DBT_WAREHOUSE_PORT: "5433"
+      DBT_WAREHOUSE_USER: synthetic
+      DBT_WAREHOUSE_PASSWORD: synthetic
+      DBT_WAREHOUSE_DATABASE: spotify_warehouse
+      DBT_WAREHOUSE_SCHEMA: gold
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: python -m pip install -e '.[test,dbt]'
+      - run: dbt parse --no-partial-parse --project-dir dbt --profiles-dir dbt/profiles
+      - run: dbt compile --no-populate-cache --no-introspect --project-dir dbt --profiles-dir dbt/profiles
+      - run: python scripts/validate_dbt_sql.py
+
+  airflow-dag-parse:
+    runs-on: ubuntu-latest
+    env:
+      AIRFLOW_HOME: ${{ runner.temp }}/spotify-airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Install Airflow with its supported constraints
+        run: |
+          python -m pip install \
+            --constraint "https://raw.githubusercontent.com/apache/airflow/constraints-3.4.1/constraints-3.13.txt" \
+            "apache-airflow==3.4.1" "pytest>=8.3,<9" .
+      - run: python -m pytest tests/test_airflow_dag.py -q

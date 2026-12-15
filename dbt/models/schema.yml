@@ -1,0 +1,77 @@
+version: 2
+
+models:
+  - name: stg_plays
+    columns:
+      - name: played_at_utc
+        tests: [not_null]
+      - name: track_id
+        tests: [not_null]
+
+  - name: dim_track
+    columns:
+      - name: track_key
+        tests: [not_null, unique]
+      - name: track_id
+        tests: [not_null, unique]
+
+  - name: dim_artist
+    columns:
+      - name: artist_key
+        tests: [not_null, unique]
+      - name: artist_id
+        tests: [not_null, unique]
+
+  - name: dim_date
+    columns:
+      - name: date_key
+        tests: [not_null, unique]
+
+  - name: bridge_track_artist
+    columns:
+      - name: track_artist_key
+        tests: [not_null, unique]
+      - name: track_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_track')
+                field: track_key
+      - name: artist_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_artist')
+                field: artist_key
+
+  - name: fact_plays
+    columns:
+      - name: play_key
+        tests: [not_null, unique]
+      - name: track_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_track')
+                field: track_key
+      - name: date_key
+        tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+
+  - name: mart_artist_listening
+    columns:
+      - name: artist_id
+        tests: [not_null, unique]
+
+  - name: mart_track_listening
+    columns:
+      - name: track_id
+        tests: [not_null, unique]
+
+  - name: mart_daily_listening
+    columns:
+      - name: date_key
+        tests: [not_null, unique]

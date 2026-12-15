@@ -1,0 +1,11 @@
+Total Listening Events = SUM ( mart_daily_listening[play_events] )
+
+Unique Tracks Per Day = SUM ( mart_daily_listening[unique_tracks] )
+
+Artist Listening Events = SUM ( mart_artist_listening[play_events] )
+
+Track Listening Events = SUM ( mart_track_listening[play_events] )
+
+Days With Listening = DISTINCTCOUNT ( mart_daily_listening[date_key] )
+
+Average Events Per Day = DIVIDE ( [Total Listening Events], [Days With Listening] )

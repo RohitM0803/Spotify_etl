@@ -1,0 +1,13 @@
+spotify_warehouse:
+  target: local
+  outputs:
+    local:
+      type: postgres
+      host: "{{ env_var('DBT_WAREHOUSE_HOST') }}"
+      port: "{{ env_var('DBT_WAREHOUSE_PORT') | int }}"
+      user: "{{ env_var('DBT_WAREHOUSE_USER') }}"
+      password: "{{ env_var('DBT_WAREHOUSE_PASSWORD') }}"
+      dbname: "{{ env_var('DBT_WAREHOUSE_DATABASE') }}"
+      schema: "{{ env_var('DBT_WAREHOUSE_SCHEMA', 'gold') }}"
+      threads: 2
+      connect_timeout: 10

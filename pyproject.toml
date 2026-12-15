@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=75,<82"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spotify-listening-pipeline"
+version = "0.1.0"
+description = "A small, testable Spotify listening history data pipeline"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "boto3>=1.40,<2",
+  "pandas>=2.2,<3",
+  "psycopg[binary]>=3.2,<4",
+  "python-dotenv>=1,<2",
+  "requests>=2.32,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.3,<9", "PyYAML>=6,<7", "pglast>=7,<8"]
+dbt = ["dbt-core>=1.11,<1.12", "dbt-postgres>=1.11,<1.12"]
+
+[project.scripts]
+spotify-pipeline = "spotify_pipeline.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-ra"

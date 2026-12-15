@@ -1,232 +1,178 @@
-# Data Engineering Project-2|Building Spotify ETL using Python and Airflow
+# Spotify Listening History Data Pipeline
 
-Create an Extract Transform Load pipeline using python and automate with airflow.
+A learning and portfolio project for collecting Spotify listening events, preserving raw API responses, validating event-level records, loading PostgreSQL Silver tables, and building analytical Gold models with dbt.
 
-![](https://miro.medium.com/max/749/1*dm8hVrPTPMenyRY4uJiBIA@2x.png)
+> **Execution status:** the unit suite and offline dbt SQL checks have run locally. A real Spotify, S3, PostgreSQL, or Docker end-to-end run has not been completed. This Windows environment has no Docker or WSL, no Spotify credentials, and no configured AWS account or bucket. Do not present the pipeline as production-deployed until those integrations have been run successfully.
 
-Image by Author
+## Architecture
 
-Inthis blog post, will explain how to create a simple ETL(Extract, Transform, Load) pipeline using Python and automate the process through Apache airflow.
+```mermaid
+flowchart LR
+    Spotify[Spotify Web API] --> Auth[OAuth PKCE and refresh]
+    Auth --> Extract[Hourly extraction with overlap watermark]
+    Extract --> Bronze[S3 Bronze: immutable JSON pages and manifests]
+    Bronze --> Transform[Pandas validation and flattening]
+    Transform --> Valid[Valid event records]
+    Transform --> Rejects[S3 rejects with reason codes]
+    Valid --> Silver[PostgreSQL silver.plays]
+    Silver --> Dbt[dbt staging, dimensions, facts, and marts]
+    Dbt --> Gold[PostgreSQL gold models]
+    Gold --> PowerBI[Power BI Desktop report]
+    Airflow[Apache Airflow DAG] -. orchestrates .-> Extract
+    Airflow -. orchestrates .-> Transform
+    Airflow -. orchestrates .-> Silver
+    Airflow -. orchestrates .-> Dbt
+```
 
-# Problem Statement:
+Airflow metadata and pipeline warehouse data use separate PostgreSQL services. XCom carries S3 manifest keys and count metadata; it does not carry DataFrames or tokens.
 
-We need to use Spotify’s API to read the data and perform some basic transformations and Data Quality checks finally will load the retrieved data to PostgreSQL DB and then automate the entire process through airflow.  **Est.Time:**[4–7 Hours]
+## Repository layout
 
-# Tech Stack / Skill used:
+```text
+src/spotify_pipeline/     OAuth, extraction, Bronze, transforms, warehouse, orchestration
+dags/                     Active Airflow 3 DAG
+sql/                      PostgreSQL Silver schema
+dbt/                      Gold models, tests, and environment-based profile
+tests/                    Synthetic unit and configuration tests
+powerbi/                  Dashboard guide and DAX measures
+legacy_dags/              Original tutorial DAGs, preserved but not loaded by Compose
+legacy/                   Original tutorial README, preserved for reference
+Extract.py, Transform.py,
+Load.py, Delete_tables.py  Original SQLite tutorial implementation, preserved
+```
 
-1.  Python
-2.  API’s
-3.  Docker
-4.  Airflow
-5.  PostgreSQL
+The local `my_played_tracks.sqlite` file was empty and was removed from Git earlier; `Load.py` remains unchanged as the tutorial implementation. New local SQLite files, credentials, and listening data are ignored by Git.
 
-# Prerequisite:
+## Data grain and limits
 
-1.  Knowledge on API
-2.  Understand what docker and docker-compose
-3.  Intermediate Python and SQL
-4.  A basic understanding of Airflow  [this](https://www.youtube.com/watch?v=AHMm1wfGuHE&t=705s) will help
+- Silver stores one row per listening event. The initial primary key is `(played_at, track_id)`.
+- Repeated plays of the same track at different timestamps remain distinct.
+- If two events share the same timestamp and track ID, both are rejected with `candidate_key_collision`. The source endpoint does not provide a stronger event ID, so this key assumption remains a known limitation.
+- Spotify’s [recently played endpoint](https://developer.spotify.com/documentation/web-api/reference/get-recently-played) returns at most 50 items (default 20), supports `after` or `before` but not both, and does not support podcast episodes. The pipeline follows returned pages and only requests forward from a watermark; it is not an unlimited historical backfill.
+- Extraction starts 24 hours back when Silver is empty. Later runs use `MAX(played_at)` from Silver minus a configurable overlap. A failed fetch, transform, or database transaction does not move that database watermark.
+- If the computer or container is offline, listening events can be missed. The endpoint is not a complete listening-history export.
+- The Personal Spotify API tier currently requires Premium for the app owner and allows the owner plus up to five allowlisted users. See [Spotify access tiers](https://developer.spotify.com/documentation/web-api/concepts/access-tiers) and [user management](https://developer.spotify.com/documentation/web-api/concepts/user-management). Recheck Spotify’s developer terms before sharing or expanding use.
 
-# Learning Outcomes:
+## Local setup
 
-1.  Understand how to interact with API to retrieve data
-2.  Handling Dataframe in pandas
-3.  Setting up Airflow and PostgreSQL through Docker-Compose.
-4.  Learning to Create DAGs in Airflow
+### 1. Install Python dependencies
 
-# Introduction:
+Python 3.11 or newer is required. A virtual environment is recommended:
 
-This is a beginner-friendly project to get started with building a simple pipeline and automating through airflow. First, we will focus on entirely building the pipeline and then extend the project by combining it with Airflow.
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e ".[test,dbt]"
+```
 
-# Building ETL Pipeline:
+On Linux or macOS, activate `.venv` and use `python -m pip` instead. Docker runs Airflow in its supported Linux container; Airflow itself is not supported natively on Windows.
 
-**Dataset:** In this project, we are using Spotify’s API so please go ahead and create an account for yourself. After creating the account head to this  [page](https://developer.spotify.com/console/get-recently-played/?limit=&after=&before=). Now you will be able to see a get token icon click that and select user recently played and click get token.
+### 2. Configure local settings
 
-![](https://miro.medium.com/max/690/1*4UKYwl00ALuF9PQj-TTJyA.png)
+Copy `.env.example` to `.env` and edit it locally. Never paste Spotify or AWS credentials into chat or commit `.env`.
 
-Image by Author
+Generate independent database passwords from hex characters so they are safe in the PostgreSQL URL, for example:
 
-You can see your token like this.
+```powershell
+python -c "import secrets; print(secrets.token_hex(32))"
+```
 
-![](https://miro.medium.com/max/749/1*CPZYseTyKH-CruoJpyNl-w.png)
+Generate the Airflow Fernet key:
 
-Image by Author
+```powershell
+python -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+```
 
-Now, this is the procedure to get the token. You may need to generate this often as it expires after some time.
+Use those values in `.env`. Create a Spotify app in the [Developer Dashboard](https://developer.spotify.com/dashboard), register exactly `http://127.0.0.1:8888/callback`, and put its Client ID in `.env`. The flow uses Authorization Code with PKCE and the `user-read-recently-played` scope; it does not need a Client Secret. Spotify requires loopback IP syntax rather than `localhost` for local redirect URIs. See [PKCE](https://developer.spotify.com/documentation/web-api/concepts/authorization-code-pkce-flow) and [redirect URI rules](https://developer.spotify.com/documentation/web-api/concepts/redirect-uri).
 
-## Extract.py
+### 3. Authorize Spotify locally
 
-We are using this token to Extract the Data from Spotify. We are Creating a function return_dataframe(). The Below python code explains how we extract API data and convert it to a Dataframe.
+```powershell
+.\.venv\Scripts\spotify-pipeline.exe auth
+```
 
-## Transform.py
+The command opens your browser. Spotify returns to the local loopback callback, then the tool writes access and refresh tokens to `.secrets/spotify_tokens.json`. The file is ignored by Git. If the refresh token expires or is revoked, run the command again.
 
-Here we are exporting the Extract file to get the data.
+### 4. Prepare AWS without creating resources from this project
 
-**def Data_Quality(load_df):** Used to check for the empty data frame, enforce unique constraints, checking for null values. Since these data might ruin our database it's important we enforce these Data Quality checks.
+Create or select a **private S3 bucket yourself** and set `S3_BUCKET`, `AWS_REGION`, `AWS_PROFILE`, and `AWS_CONFIG_DIR` in `.env`. The application does not create buckets, IAM users, or other AWS resources.
 
-**def Transform_df(load_df):** Now we are writing some logic according to our requirement here we wanted to know our favorite artist so we are grouping the songs listened to by the artist. Note: This step is not required you can implement it or any other logic if you wish but make sure you enforce the primary constraint.
+Use a least-privilege IAM policy limited to this bucket and the `bronze/*`, `silver-stage/*`, and `rejects/*` prefixes. The runtime needs `s3:GetObject` and `s3:PutObject`; Silver rebuild additionally needs `s3:ListBucket` restricted to `bronze/*`. It does not need `s3:DeleteObject`. Raw object keys are unique and writes use S3 conditional create requests. Set an AWS Budget alert before the first run; even low-volume S3 and API usage can incur charges.
 
-## Load.py
+The Compose file mounts the AWS shared configuration directory read-only. On Windows, use a forward-slash absolute path such as `C:/Users/your-name/.aws` in `.env`.
 
-In the load step, we are using sqlalchemy and SQLite to load our data into a database and save the file in our project directory.
+### 5. Check configuration and start local services
 
-Finally, we have completed our ETL pipeline successfully. The structure of the project folder should look like this(inside the project folder we have 3 files).
+After filling every required `.env` value:
 
-E:\DE\PROJECTS\SPOTIFY_ETL\SPOTIFY_ETL  
-│   Extract.py  
-│   Load.py  
-│   my_played_tracks.sqlite  
-│   spotify_etl.py  
-│   Transform.py  
-└───
+```powershell
+docker compose config
+docker compose up --build
+```
 
-After running the  **Load.py**  you could see a .sqlite file will be saved to the project folder, to check the data inside the file head  [here](https://inloop.github.io/sqlite-viewer/)  and drop your file.
+The Compose setup creates two local PostgreSQL services: Airflow metadata and the `spotify_warehouse` data warehouse. It does not create AWS resources. The Airflow API is bound to `127.0.0.1:8080`; its first-run password is generated and persisted in the `airflow-home` volume. Read it locally with:
 
-![](https://miro.medium.com/max/749/1*OpGD1spYMVIulWVCKPttlw.png)
+```powershell
+docker compose exec airflow-api-server cat /opt/airflow/airflow-home/simple_auth_manager_passwords.json.generated
+```
 
-Image by Author
+Log in as the `AIRFLOW_ADMIN_USERNAME` from `.env`, unpause `spotify_listening_pipeline`, and trigger it. The DAG is scheduled hourly with `catchup=False`, three retries with exponential backoff, timeouts, and one active run at a time.
 
-Now we will automate this process using Airflow.
+The warehouse is exposed on host port `5433`. The API appends validated data into `silver.plays`; dbt creates Gold models in the `gold` schema.
 
-# Automating through Airflow
+## Pipeline stages
 
-For those who have made it this far I appreciate your efforts 👏 but from here it gets a little tricky. Hence, I am mentioning some important points below.
+1. **Refresh auth:** load the local token and refresh it before expiry without logging the token.
+2. **Extract to Bronze:** read the Silver watermark, subtract overlap, fetch paginated responses, and write original response bodies plus a manifest to S3.
+3. **Validate and transform:** flatten track, album, artist, context, and timestamp fields. Invalid records and collision rows are stored under the `rejects/` prefix with reason codes.
+4. **Load Silver:** insert valid events and audit counts in one PostgreSQL transaction with `ON CONFLICT (played_at, track_id) DO NOTHING`.
+5. **Build Gold:** dbt creates `dim_track`, `dim_artist`, `dim_date`, `bridge_track_artist`, `fact_plays`, and artist, track, and daily marts.
+6. **Reconcile:** verify source/valid/rejected/inserted counts and mark the ingestion audit row successful.
 
-1.  We have completed an ETL and this itself is a mini project hence save the work.
-2.  Now we are going to extend this with airflow using docker.
-3.  Why docker? we are using docker since it’s easier to install and maintain and it's OS independent.
-4.  How to set up airflow using Docker? Follow the guide provided in this  [blog](https://medium.com/@garc1a0scar/how-to-start-with-apache-airflow-in-docker-windows-902674ad1bbe).
-5.  You need to change the Yaml file alone from the above guidelines please refer  [here](https://github.com/sidharth1805/Spotify_etl/blob/main/docker-compose.yml).
-6.  After setting up the airflow place your dags inside the dags folder.
-7.  After the docker is up you could see 4 services running.
+`track_duration_ms` is Spotify track metadata, not actual time listened. The Gold models avoid follower counts, track popularity, and other unavailable metrics.
 
-![](https://miro.medium.com/max/749/1*txaw4D2bowisN98SbG6PZQ.png)
+## Tests and checks
 
-Image by Author
+Run the local unit suite:
 
-Your Airflow folder should look like the below structure.
+```powershell
+.\.venv\Scripts\python.exe -m pytest -q
+```
 
-C:\USERS\SIDHA\DOCKER\AIRFLOW  
-│   docker-compose.yml  
-├───dags  
-│   │   YOUR_DAGS.py  
-├───logs  
-├───plugins  
-└───scripts
+Run the offline dbt checks:
 
-Now that we have set up airflow we can view the airflow UI by visiting the  [8080 port](http://localhost:8080/). The username and password would be airflow.
+```powershell
+$env:DBT_WAREHOUSE_HOST = "127.0.0.1"
+$env:DBT_WAREHOUSE_PORT = "5433"
+$env:DBT_WAREHOUSE_USER = "synthetic"
+$env:DBT_WAREHOUSE_PASSWORD = "synthetic"
+$env:DBT_WAREHOUSE_DATABASE = "spotify_warehouse"
+$env:DBT_WAREHOUSE_SCHEMA = "gold"
+.\.venv\Scripts\dbt.exe parse --no-partial-parse --project-dir dbt --profiles-dir dbt/profiles
+.\.venv\Scripts\dbt.exe compile --no-populate-cache --no-introspect --project-dir dbt --profiles-dir dbt/profiles
+.\.venv\Scripts\python.exe scripts/validate_dbt_sql.py
+```
 
-It’s time to create the required Dag for our project. But Before Jumping on to DAG let us understand what dag is DAG stands for Directed Acyclic Graph which is a set of tasks defined in the order of execution.
+These checks do not connect to Spotify, AWS, or PostgreSQL. The GitHub Actions workflow runs unit tests, dbt parse/compile plus SQL parsing, and an Airflow DAG parse on Linux. A live run is still needed to verify service startup, API permissions, S3 policy, PostgreSQL transactions, dbt model execution, and the Airflow UI.
 
-![](https://miro.medium.com/max/749/1*cImMkJ3NRWWLmw2o4mH9NQ.png)
+## Recovery and rebuild
 
-Image by Author
+- **401 / expired access token:** the refresh task refreshes it. If Spotify returns `invalid_grant`, reauthorize locally using the command above.
+- **429 or transient API failures:** GET requests retry 429 and transient 5xx responses, honoring `Retry-After`. Spotify quota and rate limits still apply.
+- **Empty response:** the raw empty response is preserved, transformation emits zero valid and rejected records, and the run can reconcile with zero rows.
+- **Rejected records:** inspect the private S3 `rejects/` object for reason codes and source items. Never copy personal records into public examples.
+- **S3 or PostgreSQL unavailable:** Airflow retries the task. A PostgreSQL transaction rolls back the event inserts and audit row together.
+- **Rebuild Silver from Bronze:** back up Silver first, then run `spotify-pipeline rebuild-silver --confirm-truncate` in a configured environment. This explicitly truncates `silver.plays` and `silver.ingestion_audit` before replaying committed Bronze manifests. It does not delete or rewrite Bronze. Afterward, run `dbt build` to refresh Gold. Do not run this command against a database whose current Silver data you need to retain.
+- **Stop local containers:** `docker compose down` stops services and keeps named database volumes. Avoid `docker compose down --volumes` unless you intend to erase local Airflow and warehouse databases.
 
-So inside our dag, we need to create tasks to get our job done. To keep it simple I will use two tasks i.e. one to create Postgres Table and another to load the Data to the Table our dag will look like this.
+## Power BI
 
-![](https://miro.medium.com/max/679/1*hYbRd0gKRffQZn1Xipt-BA.png)
+Power BI Desktop is not installed in this environment, so there is no `.pbix` artifact and no report execution is claimed. The report layout, model connection steps, and DAX measures are in [`powerbi/dashboard_guide.md`](powerbi/dashboard_guide.md) and [`powerbi/measures.dax`](powerbi/measures.dax). The guide uses only collected event counts and labels UTC hour metrics accordingly.
 
-## spotify_etl.py
+## Legacy tutorial code
 
-In this Python File will write a logic to extract data from API → Do Quality Checks →Transform Data.
+The original root-level SQLite scripts, original README, and old Airflow DAGs are preserved for comparison. The active Compose setup only mounts `dags/`, so it does not load `legacy_dags/`. Do not run `Delete_tables.py` unless you deliberately want to drop the legacy SQLite tables.
 
-1.  **yesterday = today — datetime.timedelta(days=1)**  → Defines the number of days you want data for, change as you wish since our job is the daily load I have set it to 1.
-2.  **def spotify_etl()**  → Core function which returns the Data Frame to the DAG python file.
-3.  This file needs to be placed inside the dags folder
+## License
 
-## spotify_final_dag.py
-
-This is the most important section you need to pay attention to. First, learn the basics about airflow DAG’s  [here](https://airflow.apache.org/docs/apache-airflow/stable/core-concepts/dags.html)  it might take around 15 mins or you can search for it on youtube. After the basics please follow the below guideline.
-
-1.  **from airflow.operators.python_operator import PythonOperator**  → we are using the python operator to perform python functions such as inserting DataFrame to the table.
-2.  **from airflow.providers.postgres.operators.postgres import PostgresOperator**  → we are using the Postgres operator to create tables in our Postgres database.
-3.  **from airflow. hooks.base_hook import BaseHook**  → A hook is an abstraction of a specific API that allows Airflow to interact with an external system. Hooks are built into many operators, but they can also be used directly in DAG code. We are using a hook here to connect Postgres Database from our python function
-4.  **from spotify_etl import spotify_etl**  → Importing spotify_etl function from spotify_etl.py
-
-## Code Explanation:
-
-Setting up the default arguments and interval time. We can change the interval time start date according to our needs.
-
-![](https://miro.medium.com/max/749/1*YoZQLQWbgXUn4WOo_Z1o7Q.png)
-
-Understanding Postgres connection and task.
-
-1.  **conn = BaseHook.get_connection(‘[Your Connection ID]’)**  → Connects to your Postgres DB.
-2.  **df.to_sql(‘[Your Table Name]’, engine, if_exists=’replace’)**  → Loads the DF to the table
-3.  **create_table >> run_etl**  → Defining the flow of the task
-
-![](https://miro.medium.com/max/749/1*WjsH1W213_nOkQv8pgrAvA.png)
-
-## Setting up the Postgres Connection on Airflow UI:
-
-Head to the Airflow UI and click connection.
-
-![](https://miro.medium.com/max/749/1*uLaXIfiaWXPbVCJPr8oeMg.png)
-
-Then create a connection.
-
-1.  **The connection id:**  postgre_sql would be the one we used in our code.
-2.  **Connection Type:**  Postgres
-3.  **Host:** Postgres
-4.  **Schema:**  spotify_db, you can use your own name but make sure to check in the proper database when validating.
-5.  **Login:** airflow
-6.  **Password:**  airflow
-7.  **Port:**  5432
-
-![](https://miro.medium.com/max/749/1*WJQ5g1OCONYLy-nYP4DBDQ.png)
-
-Now its time to deploy :)
-
-## **Deployment:**
-
-Check for your Dag in the dags section
-
-![](https://miro.medium.com/max/749/1*S0T8xwbjYmgl1hZLy70Z-A.png)
-
-![](https://miro.medium.com/max/749/1*J8wRUrI_5YYVoh8eeDP1vw.png)
-
-After activation now run the dag by triggering.
-
-![](https://miro.medium.com/max/749/1*vK59llhtj85Q-MZg1qL5bA.png)
-
-After completion check for the logs.
-
-![](https://miro.medium.com/max/749/1*BuGKkg7OIav6AOGFTgSwcw.png)
-
-Now we will validate by connecting to the Postgres database. Open terminal and execute:  **pgcli -h localhost -p 5432 -u airflow -d spotify_db.**It will prompt for a password, enter airflow. Here  **spotify_db** is our database name or schema of connection.
-
-![](https://miro.medium.com/max/749/1*NoiKtC3VXkhOV9BySpH1TA.png)
-
-Type \d to see the tables.
-
-![](https://miro.medium.com/max/501/1*jIO4zUKsmKPxz7jfVkNTLQ.png)
-
-We can see our table is created and now let's check the data.
-
-![](https://miro.medium.com/max/749/1*BcUcfyKepcxVLisLEUk_Cw.png)
-
-Finally, we have made it :)
-
-Now our requirement is to automate this entire process for demonstration purposes let me change the airflow interval time to  **3 mins**  and listen to some music🎵🎵🎵.
-
-Now the current timestamp is shown below, let’s check after some time.
-
-![](https://miro.medium.com/max/553/1*1o7tk-Sy4CfoJK6TB6u1Jw.png)
-
-Hurray 🥳 we have made it.
-
-![](https://miro.medium.com/max/749/1*sqe43Kaofk9I-AmLzXQvIA.png)
-
-The new song that I just listened to has been uploaded to our database automatically.
-
-Let’s check the logs and task details. It’s a  **scheduled task**.
-
-![](https://miro.medium.com/max/749/1*UXLjVHYORJ69U3QZdIuSgg.png)
-
-![](https://miro.medium.com/max/749/1*7OM4LPzn7sR66cjBMGgNnw.png)
-
-# Conclusion:
-
-**Note:**  We may need to change the token in our ETL python file since it expires after some time. There are some limitations to this project they can be overcome by using a refresh token to automatically renew the token and we can set up the airflow in cloud services to run 24/7 and pick data once a day making it a Daily load but to make this beginner-friendly I haven't covered those I will let those as TODO 😉.
-
-Github Repo:[https://github.com/sidharth1805/Spotify_etl](https://github.com/sidharth1805/Spotify_etl). I hope you would have enjoyed the guided project a lot. I am pretty sure that you will face a lot of issues while doing the project Stack overflow is our best friend and feel free to connect with me on  [LinkedIn](https://www.linkedin.com/in/sidharth-ramalingam/)  for any further questions. Follow me on  [medium](https://medium.com/@sidharth.ramalingam) to learn more about Data engineering stuff.
+MIT. See [LICENSE](LICENSE).

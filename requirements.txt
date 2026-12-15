@@ -1,4 +1,2 @@
-pandas
-requests
-SQLAlchemy
-psycopg2-binary
+# Runtime dependencies and supported version ranges are defined in pyproject.toml.
+-e .

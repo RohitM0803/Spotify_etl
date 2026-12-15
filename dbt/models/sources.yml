@@ -1,0 +1,14 @@
+version: 2
+
+sources:
+  - name: spotify_silver
+    schema: silver
+    description: Validated one-row-per-play data loaded from immutable Bronze runs.
+    tables:
+      - name: plays
+        description: One candidate event per (played_at, track_id), stored in UTC.
+        columns:
+          - name: played_at
+            tests: [not_null]
+          - name: track_id
+            tests: [not_null]
